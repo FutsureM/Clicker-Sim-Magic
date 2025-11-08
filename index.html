@@ -1,0 +1,1051 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Clicker Simulator Mágico</title>
+    <!-- Carga de Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Carga de la fuente Inter -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap" rel="stylesheet">
+    <!-- Carga de íconos de Lucide (para Pets y UI) -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        :root {
+            --color-primary: #5b21b6; /* Violet-700 */
+            --color-secondary: #c084fc; /* Purple-400 */
+            --color-accent: #fcd34d; /* Amber-300 */
+            --color-bg: #1f2937; /* Gray-800 */
+        }
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: var(--color-bg);
+            color: white;
+            transition: background-color 0.3s;
+        }
+        .main-bg {
+            background-image: linear-gradient(135deg, #1f2937 0%, #0f172a 100%);
+        }
+        .magic-card {
+            background-color: #374151; /* Gray-700 */
+            border: 2px solid var(--color-secondary);
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.5), 0 4px 6px -2px rgba(91, 33, 182, 0.5);
+        }
+        .magic-button {
+            transition: all 0.1s ease-in-out;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3);
+        }
+        .magic-button:active {
+            transform: translateY(2px);
+            box-shadow: 0 2px 4px -1px rgba(0, 0, 0, 0.3);
+        }
+        .click-pulse {
+            animation: pulse-ring 0.4s ease-out;
+        }
+        @keyframes pulse-ring {
+            0% { transform: scale(1); opacity: 0.8; }
+            50% { transform: scale(1.1); opacity: 0.4; }
+            100% { transform: scale(1); opacity: 0; }
+        }
+        .coin-flash {
+            animation: coin-flash-anim 0.3s ease-out;
+            background-color: var(--color-accent);
+        }
+        @keyframes coin-flash-anim {
+            0% { opacity: 1; }
+            100% { opacity: 0; }
+        }
+
+        /* Ocultar scrollbar en el modal */
+        .no-scrollbar::-webkit-scrollbar {
+            display: none;
+        }
+        .no-scrollbar {
+            -ms-overflow-style: none; /* IE and Edge */
+            scrollbar-width: none; /* Firefox */
+        }
+
+        /* Clase para el título del modal */
+        .modal-title-magic {
+            color: var(--color-accent);
+            font-weight: 900;
+            text-shadow: 1px 1px 2px #5b21b6;
+        }
+        
+        /* Estilo para los tooltips de mascotas */
+        .pet-tooltip {
+            visibility: hidden;
+            opacity: 0;
+            transition: opacity 0.3s, visibility 0.3s;
+            z-index: 10;
+        }
+
+        .pet-item:hover .pet-tooltip {
+            visibility: visible;
+            opacity: 1;
+        }
+
+    </style>
+    <!-- Firebase Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, getDocs, query, where, writeBatch, runTransaction } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+        // Global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        setLogLevel('Debug');
+
+        let firebaseApp, db, auth;
+        // Exponer al objeto window para que sean accesibles desde el script global
+        window.userId = null; 
+        window.isAuthReady = false; 
+
+        const gameStateRef = (uid) => doc(db, `artifacts/${appId}/users/${uid}/magic_clicker_state`, 'game_state');
+        
+        // --- Game State & Firebase Logic ---
+        window.gameState = {
+            energy: BigInt(0),
+            coins: 0,
+            gems: 0,
+            diamonds: 0,
+            rebirthCount: 0,
+            multiplierLevel: 1,
+            autoclickLevel: 0,
+            megaClickLevel: 0,
+            petSlots: 2,
+            allPets: [], // {id: uuid, type: 'Pato', energyBonus: 0.15, coinBonus: 0.05, equipped: true/false}
+            equippedPets: []
+        };
+        window.BigInt = BigInt; // Expose BigInt globally for convenience
+
+        const PETS_DATA = [
+            { type: 'Gallina', icon: '🥚', rarity: 'Legendario', prob: 0.005, eMult: 0.75, cMult: 0.25, color: 'yellow-500' },
+            { type: 'Gato', icon: '🐈', rarity: 'Épico', prob: 0.05, eMult: 0.60, cMult: 0.20, color: 'purple-500' },
+            { type: 'Perro', icon: '🐕', rarity: 'Raro', prob: 0.10, eMult: 0.45, cMult: 0.15, color: 'blue-500' },
+            { type: 'Ganso', icon: '🦢', rarity: 'No común', prob: 0.25, eMult: 0.30, cMult: 0.10, color: 'green-500' },
+            { type: 'Pato', icon: '🦆', rarity: 'Común', prob: 0.60, eMult: 0.15, cMult: 0.05, color: 'gray-400' },
+        ];
+        
+        // Helper function for custom UUID generation
+        const generateUUID = () => crypto.randomUUID();
+
+        // Conversión de BigInt a String para guardar en Firestore
+        const serializeState = (state) => {
+            const serializable = { ...state };
+            serializable.energy = state.energy.toString();
+            // Store equippedPets and allPets directly as they are arrays of simple objects
+            return JSON.stringify(serializable);
+        };
+
+        // Conversión de String a BigInt al cargar de Firestore
+        const deserializeState = (data) => {
+            if (!data) return null;
+            const parsed = JSON.parse(data);
+            if (parsed.energy !== undefined) {
+                parsed.energy = BigInt(parsed.energy);
+            }
+            return parsed;
+        };
+
+        // --- Firebase Initialization and Auth ---
+        window.initFirebase = async () => {
+            try {
+                if (Object.keys(firebaseConfig).length === 0) {
+                    console.error("Firebase config is empty. Cannot initialize.");
+                    return;
+                }
+                firebaseApp = initializeApp(firebaseConfig);
+                db = getFirestore(firebaseApp);
+                auth = getAuth(firebaseApp);
+
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        window.userId = user.uid; // Usar window.userId
+                        window.isAuthReady = true; // Usar window.isAuthReady
+                        console.log("Firebase Auth Ready. User ID:", window.userId);
+                        // Start listening for game state once authenticated
+                        window.startFirestoreListener();
+                    } else {
+                        console.log("No user signed in.");
+                        window.isAuthReady = true; // Usar window.isAuthReady
+                        window.userId = crypto.randomUUID(); // Usar window.userId
+                        window.setupLocalFallback();
+                    }
+                });
+            } catch (error) {
+                console.error("Error initializing Firebase:", error);
+                // Fallback to local storage if Firebase fails completely (not ideal, but safer)
+                window.isAuthReady = true; // Usar window.isAuthReady
+                window.userId = crypto.randomUUID(); // Usar window.userId
+                window.setupLocalFallback();
+            }
+        };
+
+        window.setupLocalFallback = () => {
+            console.warn("Using local fallback (no persistence across sessions/users).");
+            // Set up a periodic save to console (since localStorage is disallowed)
+            setInterval(() => {
+                console.log("Local Game State:", gameState);
+            }, 60000); // Log state every minute
+            window.updateUI(); // Initial UI update
+        }
+
+        // --- Firestore Listener and Saving ---
+        window.startFirestoreListener = () => {
+            if (!db || !window.userId) return; // Usar window.userId
+
+            const unsub = onSnapshot(gameStateRef(window.userId), (docSnapshot) => { // Usar window.userId
+                if (docSnapshot.exists()) {
+                    const loadedState = deserializeState(docSnapshot.data().state);
+                    // Apply loaded state, ensuring BigInt conversion
+                    window.gameState = { ...window.gameState, ...loadedState };
+                    console.log("Game state loaded/updated from Firestore.");
+                } else {
+                    console.log("No game state found. Setting initial state.");
+                    // Initial save if document doesn't exist
+                    window.saveGameState();
+                }
+                window.updateUI();
+            }, (error) => {
+                console.error("Error listening to game state:", error);
+            });
+            // Cleanup function can be returned here if needed, but for a single-page app it's usually fine.
+            // window.unsubFirestore = unsub;
+        };
+
+        window.saveGameState = async () => {
+            if (!db || !window.userId || !window.isAuthReady) { // Usar window.userId y window.isAuthReady
+                console.warn("Attempted to save state before Auth was ready or DB was initialized.");
+                return;
+            }
+            try {
+                const serializedState = serializeState(window.gameState);
+                await setDoc(gameStateRef(window.userId), { state: serializedState }); // Usar window.userId
+                // console.log("Game state saved successfully.");
+            } catch (error) {
+                console.error("Error saving game state:", error);
+            }
+        };
+
+        window.addEventListener('load', window.initFirebase);
+    </script>
+</head>
+<body class="main-bg min-h-screen">
+
+    <!-- Notificación flotante de moneda -->
+    <div id="coin-notification-container" class="fixed inset-0 pointer-events-none z-50"></div>
+
+    <!-- Contenedor Principal (Flexbox responsive) -->
+    <div class="flex flex-col lg:flex-row min-h-screen">
+
+        <!-- Panel Izquierdo (Móvil: Arriba, PC: Izquierda - Controles y Upgrades) -->
+        <div id="left-panel" class="lg:w-1/4 p-4 space-y-4 order-2 lg:order-1 bg-gray-900/50 lg:bg-transparent">
+            
+            <!-- Bloque de Mejoras -->
+            <div id="upgrades-block" class="magic-card p-4 rounded-xl">
+                <h2 class="text-xl font-bold text-center text-white mb-3">Mejoras de Energía</h2>
+                
+                <!-- Multiplicador de Energía -->
+                <div class="space-y-2">
+                    <button id="buy-multiplier" onclick="window.buyUpgrade('multiplier')" 
+                        class="magic-button w-full bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 px-4 rounded-lg flex justify-between items-center text-left disabled:bg-indigo-900 disabled:opacity-50"
+                        title="Aumenta la energía ganada por clic (+1 por nivel).">
+                        <span class="flex-1">Multiplicador de Clic (Nivel <span id="multiplier-lvl">1</span>/100)</span>
+                        <span class="text-xs font-mono ml-2">Costo: <span id="multiplier-cost">10 E</span></span>
+                    </button>
+                    <p class="text-xs text-gray-400">Energía base por clic: <span id="current-click-value">1</span></p>
+                </div>
+                
+                <hr class="my-4 border-gray-600">
+                
+                <!-- Autoclick -->
+                <div class="space-y-2">
+                    <button id="buy-autoclick" onclick="window.buyUpgrade('autoclick')" 
+                        class="magic-button w-full bg-pink-600 hover:bg-pink-700 text-white font-semibold py-2 px-4 rounded-lg flex justify-between items-center text-left disabled:bg-pink-900 disabled:opacity-50"
+                        title="Genera Energía automáticamente.">
+                        <span class="flex-1">Autoclick (Nivel <span id="autoclick-lvl">0</span>)</span>
+                        <span class="text-xs font-mono ml-2">Costo: <span id="autoclick-cost">5 C</span></span>
+                    </button>
+                    <p class="text-xs text-gray-400">Genera <span id="autoclick-amount">0</span> Energy cada <span id="autoclick-time">5.0</span>s</p>
+                </div>
+
+                <hr class="my-4 border-gray-600">
+
+                <!-- Mega Click (Monedas) -->
+                <div class="space-y-2">
+                    <button id="buy-megaclick" onclick="window.buyUpgrade('megaclick')" 
+                        class="magic-button w-full bg-yellow-600 hover:bg-yellow-700 text-white font-semibold py-2 px-4 rounded-lg flex justify-between items-center text-left disabled:bg-yellow-900 disabled:opacity-50"
+                        title="Genera Monedas automáticamente.">
+                        <span class="flex-1">Mega Click (Nivel <span id="megaclick-lvl">0</span>/20)</span>
+                        <span class="text-xs font-mono ml-2">Costo: <span id="megaclick-cost">5 G</span></span>
+                    </button>
+                    <p class="text-xs text-gray-400">Genera <span id="megaclick-amount">0</span> Monedas cada <span id="megaclick-time">50</span>s</p>
+                </div>
+
+            </div>
+            
+            <!-- Bloque de Rebirth -->
+            <div class="magic-card p-4 rounded-xl text-center">
+                <h2 class="text-xl font-bold text-red-400 mb-3">Rebirth System</h2>
+                <p class="text-sm text-gray-300 mb-3">Al renacer, reinicias energía y monedas, pero obtienes un impulso permanente de <span class="font-bold text-green-300">+10%</span> de Energía por Rebirth.</p>
+                <div class="flex justify-center items-center mb-3">
+                    <span class="text-lg font-bold mr-2">Rebirths:</span>
+                    <span id="rebirth-count" class="text-3xl font-extrabold text-white">0</span>
+                </div>
+                <button id="do-rebirth" onclick="window.confirmRebirth()"
+                    class="magic-button w-full bg-red-600 hover:bg-red-700 text-white font-extrabold py-3 px-6 rounded-lg text-lg disabled:bg-red-900 disabled:opacity-50"
+                    title="¡Renacer te da un boost permanente! (Requiere 1M Monedas)">
+                    Renacer (Costo: 1M Monedas)
+                </button>
+            </div>
+        </div>
+
+        <!-- Panel Central (Clickeador y Monedas) -->
+        <div id="center-panel" class="flex-1 p-4 flex flex-col items-center justify-center order-1 lg:order-2">
+
+            <!-- HUD de Recursos -->
+            <div id="resource-hud" class="w-full max-w-lg mb-8 magic-card p-4 rounded-xl">
+                <div class="flex justify-between flex-wrap gap-2 text-sm md:text-base">
+                    <div class="flex flex-col items-center p-2 rounded-lg bg-gray-700 flex-1 min-w-[100px] text-center">
+                        <span class="text-xs text-gray-400">Energy (E)</span>
+                        <span id="energy-display" class="text-3xl font-extrabold text-blue-300">0</span>
+                    </div>
+                    <div class="flex flex-col items-center p-2 rounded-lg bg-gray-700 flex-1 min-w-[100px] text-center">
+                        <span class="text-xs text-gray-400">Monedas (C)</span>
+                        <span id="coins-display" class="text-xl font-bold text-yellow-500">0</span>
+                    </div>
+                    <div class="flex flex-col items-center p-2 rounded-lg bg-gray-700 flex-1 min-w-[100px] text-center">
+                        <span class="text-xs text-gray-400">Gemas (G)</span>
+                        <span id="gems-display" class="text-xl font-bold text-purple-400">0</span>
+                    </div>
+                    <div class="flex flex-col items-center p-2 rounded-lg bg-gray-700 flex-1 min-w-[100px] text-center">
+                        <span class="text-xs text-gray-400">Diamantes (D)</span>
+                        <span id="diamonds-display" class="text-xl font-bold text-cyan-400">0</span>
+                    </div>
+                </div>
+                <p id="rebirth-bonus-display" class="text-center text-sm mt-3 text-green-400 font-semibold">Bono de Rebirth: 0%</p>
+            </div>
+
+            <!-- Botón de Clic Principal (Energy) -->
+            <div class="relative w-64 h-64 md:w-80 md:h-80 flex items-center justify-center">
+                <div id="click-ring" class="absolute inset-0 rounded-full bg-purple-500/50 opacity-0 pointer-events-none"></div>
+                <button id="magic-click-button" onclick="window.handleClick()"
+                    class="relative w-full h-full rounded-full bg-gradient-to-br from-indigo-700 to-purple-800 
+                           hover:from-indigo-600 hover:to-purple-700 active:from-indigo-800 active:to-purple-900 
+                           magic-button text-white font-extrabold text-3xl flex items-center justify-center border-4 border-purple-300 
+                           shadow-2xl shadow-purple-500/50 transition-all duration-100 ease-out">
+                    <div class="flex flex-col items-center">
+                        <svg class="w-16 h-16 md:w-20 md:h-20" fill="currentColor" viewBox="0 0 24 24">
+                            <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm-1-14v4H7l5 7v-4h4l-5-7z"/>
+                        </svg>
+                        <span class="mt-2 text-xl md:text-2xl">Click!</span>
+                    </div>
+                </button>
+            </div>
+            <p id="click-value-text" class="mt-4 text-lg text-gray-300 font-semibold">Genera: 1 Energy</p>
+
+            <!-- Mascotas Equipadas (Mobile view) -->
+            <div id="equipped-pets-mobile" class="lg:hidden w-full max-w-lg mt-8 magic-card p-3 rounded-xl">
+                <h3 class="text-lg font-bold text-center text-gray-300 mb-2">Mascotas Equipadas</h3>
+                <div id="mobile-pet-slots" class="flex justify-center space-x-2">
+                    <!-- Slots de mascotas se renderizarán aquí -->
+                </div>
+            </div>
+        </div>
+
+        <!-- Panel Derecho (Móvil: Abajo, PC: Derecha - Pets/Eggs) -->
+        <div id="right-panel" class="lg:w-1/4 p-4 space-y-4 order-3 lg:order-3 bg-gray-900/50 lg:bg-transparent">
+
+            <!-- Bloque de Huevos (Gacha) -->
+            <div class="magic-card p-4 rounded-xl text-center">
+                <h2 class="text-xl font-bold text-purple-400 mb-3">Huevos Mágicos</h2>
+                <div class="text-7xl mb-4 animate-bounce">🥚</div>
+                <p class="text-sm text-gray-300 mb-3">¡Gasta 10 Gemas para obtener una Mascota Mágica!</p>
+                <button id="open-egg" onclick="window.openEgg()"
+                    class="magic-button w-full bg-purple-600 hover:bg-purple-700 text-white font-extrabold py-3 px-6 rounded-lg text-lg disabled:bg-purple-900 disabled:opacity-50">
+                    Abrir Huevo (10 Gemas)
+                </button>
+            </div>
+
+            <!-- Bloque de Mascotas -->
+            <div class="magic-card p-4 rounded-xl">
+                <h2 class="text-xl font-bold text-teal-400 text-center mb-3">Inventario de Mascotas</h2>
+                
+                <!-- Slots y Upgrade -->
+                <div class="flex justify-between items-center mb-3 p-2 bg-gray-700 rounded-lg">
+                    <span class="text-sm text-gray-300">Espacios: <span id="pet-slots-count">2</span></span>
+                    <button id="upgrade-slots" onclick="window.upgradePetSlots()"
+                        class="magic-button bg-cyan-600 hover:bg-cyan-700 text-white text-xs font-semibold py-1 px-3 rounded-lg disabled:bg-cyan-900 disabled:opacity-50"
+                        title="Aumenta los espacios de mascotas (+1)">
+                        +1 Slot (1 Diamante)
+                    </button>
+                </div>
+
+                <!-- Mascotas Equipadas (PC view) -->
+                <h3 class="text-sm font-semibold text-gray-300 mb-1 hidden lg:block">Equipadas (<span id="equipped-count-pc">0</span>/<span id="max-slots-pc">2</span>)</h3>
+                <div id="equipped-pets-pc" class="hidden lg:grid grid-cols-2 gap-2 mb-4">
+                    <!-- Slots de mascotas se renderizarán aquí -->
+                </div>
+
+                <!-- Lista de Mascotas Obtenidas -->
+                <h3 class="text-sm font-semibold text-gray-300 mb-2">Todas las Mascotas</h3>
+                <div id="all-pets-list" class="space-y-2 max-h-60 overflow-y-auto no-scrollbar">
+                    <p class="text-center text-gray-500 text-sm italic">No hay mascotas. ¡Abre un huevo!</p>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Modal para Confirmación/Notificación -->
+    <div id="universal-modal" class="fixed inset-0 bg-black bg-opacity-70 hidden items-center justify-center z-[100]">
+        <div class="magic-card p-6 rounded-xl w-11/12 max-w-sm text-center">
+            <h2 id="modal-title" class="modal-title-magic text-3xl mb-4"></h2>
+            <p id="modal-message" class="text-gray-300 mb-6"></p>
+            <div id="modal-actions" class="flex justify-center space-x-4">
+                <button id="modal-close-btn" onclick="window.closeModal()" class="magic-button bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-4 rounded-lg">Cerrar</button>
+            </div>
+        </div>
+    </div>
+    
+    <script>
+        // Use BigInt for Energy to handle huge numbers
+        if (typeof BigInt === 'undefined') {
+            alert('Your browser does not support BigInt. The game may not scale correctly.');
+        }
+
+        const ENERGY_UNIT_COSTS = [10n, 25n, 50n, 100n, 250n, 500n, 1000n, 2500n, 5000n, 10000n, 25000n, 50000n, 100000n, 250000n, 500000n, 1000000n, 2500000n, 5000000n, 10000000n, 25000000n];
+        
+        // --- Core Functions ---
+
+        /** Formatea BigInts y números en notación K, M, B, T... */
+        const formatNumber = (num, decimals = 1) => {
+            const units = ['', 'K', 'M', 'B', 'T', 'Qd', 'Qn', 'Sx', 'Sp', 'Oc', 'No', 'D'];
+            let number = typeof num === 'bigint' ? num : BigInt(num);
+            
+            if (number < 1000) return number.toString();
+
+            const e = Math.floor(Math.log10(Number(number)) / 3);
+            const value = Number(number / (BigInt(10) ** (BigInt(e) * BigInt(3))));
+
+            if (e < units.length) {
+                return value.toFixed(decimals) + units[e];
+            } else {
+                // Fallback for extremely large numbers
+                return number.toString();
+            }
+        };
+
+        /** Calcula la próxima Energía de Clic */
+        const calculateClickValue = () => {
+            const baseEnergy = BigInt(gameState.multiplierLevel);
+            const rebirthBonus = BigInt(gameState.rebirthCount);
+            
+            // Suma de multiplicadores de mascotas equipadas
+            const petEnergyBonus = gameState.equippedPets.reduce((sum, pet) => sum + pet.eMult, 0);
+
+            // Fórmula: (Base * (1 + RebirthBonus) * (1 + PetBonus))
+            const totalBonus = 1.0 + (Number(rebirthBonus) * 0.10) + petEnergyBonus;
+            
+            // Utilizamos Math.ceil para asegurar que el BigInt resultante sea entero
+            return BigInt(Math.ceil(Number(baseEnergy) * totalBonus));
+        };
+
+        /** Calcula el costo del siguiente nivel de Multiplicador de Energía */
+        const getMultiplierCost = (level) => {
+            if (level <= ENERGY_UNIT_COSTS.length) {
+                return ENERGY_UNIT_COSTS[level - 1];
+            }
+            // Escalado exponencial simple después de los niveles iniciales
+            const base = ENERGY_UNIT_COSTS[ENERGY_UNIT_COSTS.length - 1]; // 25M
+            const diff = level - ENERGY_UNIT_COSTS.length;
+            
+            // Usa una progresión más simple para evitar BigInt overflow o complejidad excesiva
+            // Multiplica el costo base por 2.5^(diff/10)
+            const factor = BigInt(Math.ceil(2.5 ** (diff / 2) * 1000)) / BigInt(1000); // Progresión más suave
+            
+            return base * factor;
+        };
+
+        /** Calcula el costo y efecto del siguiente nivel de Autoclick */
+        const getAutoclickStats = (level) => {
+            const nextLvl = level + 1;
+            const cost = 5 + (level * 5); // +5 monedas más por nivel
+            const energy = nextLvl * 500 - (level * 250); // Nv 1: 500, Nv 2: 750, Nv 3: 1000...
+            const interval = Math.max(0.5, 5 - (level * 0.05)); // -0.05s de espera, min 0.5s
+
+            // Para el cálculo de la energía de autoclick actual:
+            const currentEnergy = level > 0 ? (level * 500 + ((level - 1) * 250)) : 0;
+            const currentInterval = level > 0 ? Math.max(0.5, 5 - ((level - 1) * 0.05)) : 5.0;
+            
+            // Ajuste simple: Nv 1: 500. Nv 2: 750. Nv 3: 1000. => 500 + 250 * (level - 1)
+            const currentEnergySimple = level > 0 ? 500 + 250 * (level - 1) : 0;
+            const currentIntervalSimple = level > 0 ? Math.max(0.5, 5 - ((level - 1) * 0.05)) : 5.0;
+
+            // Retorna stats del siguiente nivel para compra
+            return {
+                next: { cost, energy: 500 + 250 * level, interval: interval.toFixed(2) }, // Nv 1: 500 + 250*0 = 500. Nv 2: 500 + 250*1 = 750.
+                current: { energy: currentEnergySimple, interval: currentIntervalSimple.toFixed(2) }
+            };
+        };
+
+        /** Calcula el costo y efecto del siguiente nivel de Mega Click */
+        const getMegaClickStats = (level) => {
+            const nextLvl = level + 1;
+            const cost = 5 + (level * 5); // +5 gemas más por nivel
+            const coins = nextLvl; // +1 Moneda por nivel
+            const interval = Math.max(30, 50 - (level * 1)); // -1s de espera, min 30s
+
+            // Para el cálculo del Mega Click actual:
+            const currentCoins = level;
+            const currentInterval = level > 0 ? Math.max(30, 50 - ((level - 1) * 1)) : 50;
+
+            // Retorna stats del siguiente nivel para compra
+            return {
+                next: { cost, coins, interval },
+                current: { coins: currentCoins, interval: currentInterval }
+            };
+        };
+
+        // --- UI Update & Rendering ---
+
+        /** Actualiza todos los elementos de la UI */
+        window.updateUI = () => {
+            const { energy, coins, gems, diamonds, multiplierLevel, rebirthCount, autoclickLevel, megaClickLevel, petSlots, equippedPets } = gameState;
+
+            // 1. HUD de Recursos
+            document.getElementById('energy-display').textContent = formatNumber(energy, 2);
+            document.getElementById('coins-display').textContent = formatNumber(coins, 2);
+            document.getElementById('gems-display').textContent = formatNumber(gems, 2);
+            document.getElementById('diamonds-display').textContent = formatNumber(diamonds, 2);
+            
+            const clickValue = calculateClickValue();
+            document.getElementById('click-value-text').textContent = `Genera: ${formatNumber(clickValue)} Energy`;
+            
+            const rebirthBonus = (rebirthCount * 10);
+            document.getElementById('rebirth-bonus-display').textContent = `Bono de Rebirth: ${rebirthBonus}% (x${(1 + rebirthCount * 0.1).toFixed(2)})`;
+
+
+            // 2. Multiplicador de Energía
+            const nextMultiplierLevel = multiplierLevel + 1;
+            const isMultiplierMax = multiplierLevel >= 100;
+            document.getElementById('multiplier-lvl').textContent = multiplierLevel;
+            document.getElementById('current-click-value').textContent = multiplierLevel;
+            
+            const multButton = document.getElementById('buy-multiplier');
+            if (isMultiplierMax) {
+                multButton.textContent = "Multiplicador MAX";
+                multButton.disabled = true;
+            } else {
+                const cost = getMultiplierCost(multiplierLevel);
+                document.getElementById('multiplier-cost').textContent = formatNumber(cost) + " E";
+                multButton.disabled = energy < cost;
+                multButton.innerHTML = `<span class="flex-1">Multiplicador de Clic (Nivel <span id="multiplier-lvl">${multiplierLevel}</span>/100)</span>
+                                        <span class="text-xs font-mono ml-2">Costo: <span id="multiplier-cost">${formatNumber(cost)} E</span></span>`;
+            }
+
+            // 3. Autoclick
+            const autoclickStats = getAutoclickStats(autoclickLevel);
+            document.getElementById('autoclick-lvl').textContent = autoclickLevel;
+            document.getElementById('autoclick-amount').textContent = formatNumber(autoclickStats.current.energy);
+            document.getElementById('autoclick-time').textContent = autoclickStats.current.interval;
+            
+            const autoclickButton = document.getElementById('buy-autoclick');
+            autoclickButton.disabled = coins < autoclickStats.next.cost;
+            autoclickButton.innerHTML = `<span class="flex-1">Autoclick (Nivel <span id="autoclick-lvl">${autoclickLevel}</span>)</span>
+                                        <span class="text-xs font-mono ml-2">Costo: <span id="autoclick-cost">${autoclickStats.next.cost} C</span></span>`;
+
+            // 4. Mega Click
+            const isMegaClickMax = megaClickLevel >= 20;
+            const megaClickStats = getMegaClickStats(megaClickLevel);
+            document.getElementById('megaclick-lvl').textContent = megaClickLevel;
+            document.getElementById('megaclick-amount').textContent = megaClickStats.current.coins;
+            document.getElementById('megaclick-time').textContent = megaClickStats.current.interval;
+            
+            const megaClickButton = document.getElementById('buy-megaclick');
+            if (isMegaClickMax) {
+                megaClickButton.textContent = "Mega Click MAX";
+                megaClickButton.disabled = true;
+            } else {
+                megaClickButton.disabled = gems < megaClickStats.next.cost;
+                megaClickButton.innerHTML = `<span class="flex-1">Mega Click (Nivel <span id="megaclick-lvl">${megaClickLevel}</span>/20)</span>
+                                            <span class="text-xs font-mono ml-2">Costo: <span id="megaclick-cost">${megaClickStats.next.cost} G</span></span>`;
+            }
+            
+            // 5. Rebirth
+            document.getElementById('rebirth-count').textContent = rebirthCount;
+            const rebirthCost = 1000000;
+            const rebirthButton = document.getElementById('do-rebirth');
+            rebirthButton.disabled = coins < rebirthCost;
+
+            // 6. Pets & Eggs
+            const openEggButton = document.getElementById('open-egg');
+            openEggButton.disabled = gems < 10;
+            
+            document.getElementById('pet-slots-count').textContent = `${equippedPets.length}/${petSlots}`;
+            document.getElementById('equipped-count-pc').textContent = equippedPets.length;
+            document.getElementById('max-slots-pc').textContent = petSlots;
+
+            const upgradeSlotsButton = document.getElementById('upgrade-slots');
+            upgradeSlotsButton.disabled = diamonds < 1;
+            
+            renderPetSlots();
+            renderAllPets();
+            
+            // Re-sync Autoclick/MegaClick intervals
+            window.resetIntervals();
+            window.saveGameState(); // Save state on every UI update
+        };
+
+        // --- Click & Animation ---
+
+        /** Maneja el clic principal */
+        window.handleClick = () => {
+            const clickValue = calculateClickValue();
+            gameState.energy += clickValue;
+            
+            // Animación de pulso
+            const ring = document.getElementById('click-ring');
+            ring.classList.remove('click-pulse');
+            void ring.offsetWidth; // Trigger reflow
+            ring.classList.add('click-pulse');
+            
+            // Actualización de UI y Conversión
+            checkConversion();
+            window.updateUI();
+        };
+
+        /** Crea una notificación flotante de Moneda/Gema */
+        const createFloatingNotification = (x, y, text, color) => {
+            const container = document.getElementById('coin-notification-container');
+            const el = document.createElement('div');
+            el.textContent = text;
+            el.className = `absolute text-xl font-extrabold ${color} opacity-0 transition-all pointer-events-none`;
+            el.style.left = `${x}px`;
+            el.style.top = `${y}px`;
+
+            container.appendChild(el);
+
+            setTimeout(() => {
+                el.style.opacity = '1';
+                el.style.transform = 'translateY(-50px)';
+                el.style.fontSize = '2rem';
+            }, 10);
+
+            setTimeout(() => {
+                el.style.opacity = '0';
+                el.style.transform = 'translateY(-100px)';
+            }, 600);
+            
+            setTimeout(() => {
+                container.removeChild(el);
+            }, 1000);
+        };
+
+        /** Chequea y realiza la conversión de recursos */
+        const checkConversion = () => {
+            const { energy, coins, gems } = gameState;
+            let convertedCoins = 0;
+            let convertedGems = 0;
+            let convertedDiamonds = 0;
+
+            // Energy -> Coins (1M Energy = 1 Coin)
+            const coinConversionRate = 1000000n;
+            if (energy >= coinConversionRate) {
+                const newCoins = Number(energy / coinConversionRate);
+                gameState.coins += newCoins;
+                gameState.energy %= coinConversionRate;
+                convertedCoins += newCoins;
+            }
+
+            // Coins -> Gems (1K Coins = 1 Gem)
+            const gemConversionRate = 1000;
+            if (coins >= gemConversionRate) {
+                const newGems = Math.floor(coins / gemConversionRate);
+                gameState.gems += newGems;
+                gameState.coins %= gemConversionRate;
+                convertedGems += newGems;
+            }
+
+            // Gems -> Diamonds (1K Gems = 1 Diamond)
+            const diamondConversionRate = 1000;
+            if (gems >= diamondConversionRate) {
+                const newDiamonds = Math.floor(gems / diamondConversionRate);
+                gameState.diamonds += newDiamonds;
+                gameState.gems %= diamondConversionRate;
+                convertedDiamonds += newDiamonds;
+            }
+
+            // Notificaciones visuales (se necesita un punto de origen para la animación)
+            if (convertedCoins > 0) {
+                const btn = document.getElementById('magic-click-button');
+                const rect = btn.getBoundingClientRect();
+                createFloatingNotification(rect.left + rect.width / 2, rect.top + rect.height / 2, `+${formatNumber(convertedCoins)} C`, 'text-yellow-400 coin-flash');
+            }
+            if (convertedGems > 0) {
+                 const btn = document.getElementById('magic-click-button');
+                 const rect = btn.getBoundingClientRect();
+                 createFloatingNotification(rect.left + rect.width / 2, rect.top + rect.height / 2, `+${formatNumber(convertedGems)} G`, 'text-purple-400');
+            }
+             if (convertedDiamonds > 0) {
+                 const btn = document.getElementById('magic-click-button');
+                 const rect = btn.getBoundingClientRect();
+                 createFloatingNotification(rect.left + rect.width / 2, rect.top + rect.height / 2, `+${formatNumber(convertedDiamonds)} D`, 'text-cyan-400');
+            }
+        };
+
+        // --- Upgrade Logic ---
+        
+        /** Compra una mejora */
+        window.buyUpgrade = (type) => {
+            switch (type) {
+                case 'multiplier':
+                    if (gameState.multiplierLevel >= 100) return;
+                    const costE = getMultiplierCost(gameState.multiplierLevel);
+                    if (gameState.energy >= costE) {
+                        gameState.energy -= costE;
+                        gameState.multiplierLevel += 1;
+                        checkConversion();
+                        window.updateUI();
+                    }
+                    break;
+                case 'autoclick':
+                    const autoclickStatsNext = getAutoclickStats(gameState.autoclickLevel).next;
+                    if (gameState.coins >= autoclickStatsNext.cost) {
+                        gameState.coins -= autoclickStatsNext.cost;
+                        gameState.autoclickLevel += 1;
+                        window.updateUI();
+                    }
+                    break;
+                case 'megaclick':
+                    if (gameState.megaClickLevel >= 20) return;
+                    const megaClickStatsNext = getMegaClickStats(gameState.megaClickLevel).next;
+                    if (gameState.gems >= megaClickStatsNext.cost) {
+                        gameState.gems -= megaClickStatsNext.cost;
+                        gameState.megaClickLevel += 1;
+                        window.updateUI();
+                    }
+                    break;
+            }
+        };
+
+        // --- Intervals for Autoclick/Mega Click ---
+        let autoclickInterval = null;
+        let megaClickInterval = null;
+
+        const performAutoclick = () => {
+            const { energy } = getAutoclickStats(gameState.autoclickLevel).current;
+            const petEnergyBonus = gameState.equippedPets.reduce((sum, pet) => sum + pet.eMult, 0);
+            
+            // El autoclick solo se beneficia de las mascotas, no del multiplicador de clic base.
+            const totalBonus = 1.0 + petEnergyBonus; 
+            const energyGained = BigInt(Math.ceil(energy * totalBonus));
+
+            gameState.energy += energyGained;
+            checkConversion();
+            window.updateUI();
+        };
+
+        const performMegaClick = () => {
+            const { coins } = getMegaClickStats(gameState.megaClickLevel).current;
+            const petCoinBonus = gameState.equippedPets.reduce((sum, pet) => sum + pet.cMult, 0);
+            
+            const totalBonus = 1.0 + petCoinBonus;
+            const coinsGained = Math.ceil(coins * totalBonus);
+
+            gameState.coins += coinsGained;
+            checkConversion();
+            window.updateUI();
+        };
+
+        window.resetIntervals = () => {
+            // Clear existing intervals
+            if (autoclickInterval) clearInterval(autoclickInterval);
+            if (megaClickInterval) clearInterval(megaClickInterval);
+
+            const { autoclickLevel, megaClickLevel } = gameState;
+
+            // Setup Autoclick
+            if (autoclickLevel > 0) {
+                const intervalTime = getAutoclickStats(autoclickLevel).current.interval * 1000;
+                autoclickInterval = setInterval(performAutoclick, intervalTime);
+            }
+
+            // Setup Mega Click
+            if (megaClickLevel > 0) {
+                const intervalTime = getMegaClickStats(megaClickLevel).current.interval * 1000;
+                megaClickInterval = setInterval(performMegaClick, intervalTime);
+            }
+        };
+
+        // --- Rebirth System ---
+        window.confirmRebirth = () => {
+            const REBIRTH_COST = 1000000; // 1M Coins
+            if (gameState.coins < REBIRTH_COST) {
+                window.openModal("¡Costo Insuficiente!", `Necesitas ${formatNumber(REBIRTH_COST)} Monedas para Renacer. Solo tienes ${formatNumber(gameState.coins)}.`, 'Error', 'bg-red-600');
+                return;
+            }
+            
+            const rebirthBonus = (gameState.rebirthCount + 1) * 10;
+            window.openModal(
+                "¡Confirmar Renacimiento!",
+                `¿Estás seguro de que quieres renacer? Perderás toda tu Energía y Monedas, pero obtendrás un bono permanente de +10% de Energía por un total de <span class="text-green-300">${rebirthBonus}%</span>.`,
+                'Confirmar',
+                'bg-red-600',
+                window.doRebirth
+            );
+        };
+
+        window.doRebirth = () => {
+            gameState.rebirthCount += 1;
+            gameState.energy = BigInt(0);
+            gameState.coins = 0;
+            // No resetear Gems, Diamonds, Upgrades, Mega Click o Pets.
+            // Resetear el nivel del multiplicador de energía si es necesario, pero el prompt indica que el boost es PERMANENTE, así que se mantiene.
+            // gameState.multiplierLevel = 1; // Mantener upgrades
+            
+            window.closeModal();
+            window.updateUI();
+            
+            window.openModal("¡Renacimiento Exitoso!", `Has renacido ${gameState.rebirthCount} veces. ¡Tu poder mágico es ahora un ${gameState.rebirthCount * 10}% más fuerte!`, '¡Genial!', 'bg-indigo-600');
+        };
+
+        // --- Pet System (Gacha) ---
+
+        /** Abre un huevo mágico */
+        window.openEgg = () => {
+            if (gameState.gems < 10) return;
+            
+            gameState.gems -= 10;
+            const newPet = rollPet();
+            
+            // Intentar equipar automáticamente si hay slots
+            if (gameState.equippedPets.length < gameState.petSlots) {
+                newPet.equipped = true;
+                gameState.equippedPets.push(newPet);
+            } else {
+                newPet.equipped = false;
+            }
+            
+            gameState.allPets.push(newPet);
+            
+            window.updateUI();
+            window.openModal("¡Mascota Obtenida!", `¡Felicidades! Has conseguido a ${newPet.icon} el <span class="font-extrabold text-${newPet.color}">${newPet.rarity}</span> ${newPet.type}.`, 'Aceptar', `bg-${newPet.color.split('-')[0]}-600`);
+        };
+
+        /** Lógica de la tirada Gacha */
+        const rollPet = () => {
+            const rand = Math.random();
+            let cumulativeProb = 0;
+            
+            for (const petData of PETS_DATA) {
+                cumulativeProb += petData.prob;
+                if (rand < cumulativeProb) {
+                    return {
+                        id: generateUUID(),
+                        type: petData.type,
+                        icon: petData.icon,
+                        rarity: petData.rarity,
+                        eMult: petData.eMult,
+                        cMult: petData.cMult,
+                        color: petData.color,
+                        equipped: false
+                    };
+                }
+            }
+            // Fallback (debería ser el Pato si las probabilidades suman 1)
+            return {
+                id: generateUUID(), type: 'Pato', icon: '🦆', rarity: 'Común', eMult: 0.15, cMult: 0.05, color: 'gray-400', equipped: false
+            };
+        };
+        
+        /** Renderiza la lista de todas las mascotas */
+        const renderAllPets = () => {
+            const container = document.getElementById('all-pets-list');
+            container.innerHTML = '';
+            
+            if (gameState.allPets.length === 0) {
+                container.innerHTML = '<p class="text-center text-gray-500 text-sm italic py-4">No hay mascotas. ¡Abre un huevo!</p>';
+                return;
+            }
+
+            gameState.allPets.sort((a, b) => {
+                const rarityOrder = PETS_DATA.map(p => p.rarity);
+                return rarityOrder.indexOf(b.rarity) - rarityOrder.indexOf(a.rarity);
+            }).forEach(pet => {
+                const isEquipped = gameState.equippedPets.some(p => p.id === pet.id);
+                const buttonText = isEquipped ? 'Desequipar' : 'Equipar';
+                const buttonColor = isEquipped ? 'bg-red-500 hover:bg-red-600' : 'bg-green-500 hover:bg-green-600';
+                const petElement = document.createElement('div');
+                petElement.className = `pet-item relative flex items-center justify-between p-2 rounded-lg bg-gray-700/70 border-l-4 border-${pet.color.split('-')[0]}-400`;
+                petElement.innerHTML = `
+                    <div class="flex items-center space-x-2">
+                        <span class="text-2xl">${pet.icon}</span>
+                        <div>
+                            <span class="font-semibold text-white">${pet.type}</span>
+                            <span class="text-xs font-bold text-${pet.color}">${pet.rarity}</span>
+                        </div>
+                    </div>
+                    <button onclick="window.toggleEquipPet('${pet.id}')"
+                        class="magic-button text-xs font-semibold py-1 px-2 rounded ${buttonColor}">
+                        ${buttonText}
+                    </button>
+                    <!-- Tooltip -->
+                    <div class="pet-tooltip absolute right-0 top-full mt-1 p-2 bg-gray-800 rounded-lg shadow-xl border border-purple-500 text-xs w-48 text-left">
+                        <p class="font-bold mb-1">${pet.type} Stats:</p>
+                        <p>+${(pet.eMult * 100).toFixed(0)}% Energía</p>
+                        <p>+${(pet.cMult * 100).toFixed(0)}% Monedas</p>
+                        <p class="mt-1 text-gray-400">ID: ${pet.id.substring(0, 4)}...</p>
+                    </div>
+                `;
+                container.appendChild(petElement);
+            });
+        };
+        
+        /** Renderiza los slots de mascotas equipadas (para PC y móvil) */
+        const renderPetSlots = () => {
+            const equippedContainerPC = document.getElementById('equipped-pets-pc');
+            const equippedContainerMobile = document.getElementById('mobile-pet-slots');
+            equippedContainerPC.innerHTML = '';
+            equippedContainerMobile.innerHTML = '';
+
+            for (let i = 0; i < gameState.petSlots; i++) {
+                const pet = gameState.equippedPets[i];
+                
+                const getSlotContent = (pet) => {
+                    if (pet) {
+                        return `<div class="relative pet-item flex flex-col items-center justify-center h-full w-full p-2 bg-gray-600 rounded-lg border-2 border-${pet.color.split('-')[0]}-400">
+                                    <span class="text-3xl">${pet.icon}</span>
+                                    <span class="text-xs text-center font-bold text-${pet.color} truncate w-full">${pet.type}</span>
+                                    <div class="pet-tooltip absolute left-full top-0 mt-1 ml-1 p-2 bg-gray-800 rounded-lg shadow-xl border border-purple-500 text-xs w-48 text-left">
+                                        <p class="font-bold mb-1">${pet.type} Stats:</p>
+                                        <p>+${(pet.eMult * 100).toFixed(0)}% Energía</p>
+                                        <p>+${(pet.cMult * 100).toFixed(0)}% Monedas</p>
+                                    </div>
+                                </div>`;
+                    } else {
+                        return `<div class="flex items-center justify-center h-full w-full p-2 bg-gray-800 rounded-lg border border-gray-500 text-gray-500 text-sm">Vacío</div>`;
+                    }
+                };
+
+                // PC Slot
+                const slotPCEl = document.createElement('div');
+                slotPCEl.className = 'h-20';
+                slotPCEl.innerHTML = getSlotContent(pet);
+                equippedContainerPC.appendChild(slotPCEl);
+
+                // Mobile Slot
+                const slotMobileEl = document.createElement('div');
+                slotMobileEl.className = 'w-1/4 h-16';
+                slotMobileEl.innerHTML = getSlotContent(pet);
+                equippedContainerMobile.appendChild(slotMobileEl);
+            }
+        };
+
+        /** Equipa o desequipa una mascota */
+        window.toggleEquipPet = (petId) => {
+            const petIndex = gameState.allPets.findIndex(p => p.id === petId);
+            if (petIndex === -1) return;
+
+            const pet = gameState.allPets[petIndex];
+            const isEquipped = gameState.equippedPets.some(p => p.id === petId);
+
+            if (isEquipped) {
+                // Desequipar
+                gameState.equippedPets = gameState.equippedPets.filter(p => p.id !== petId);
+                pet.equipped = false;
+            } else {
+                // Equipar
+                if (gameState.equippedPets.length < gameState.petSlots) {
+                    gameState.equippedPets.push(pet);
+                    pet.equipped = true;
+                } else {
+                    window.openModal("¡Slots Llenos!", "No puedes equipar más mascotas. ¡Mejora tus slots de mascota con 1 Diamante!", 'Aceptar', 'bg-red-600');
+                    return;
+                }
+            }
+            // Sincronizar el estado de equipado en allPets (aunque ya se actualizó por referencia, es buena práctica)
+            gameState.allPets[petIndex].equipped = pet.equipped;
+            window.updateUI();
+        };
+
+        /** Compra un slot de mascota */
+        window.upgradePetSlots = () => {
+            if (gameState.diamonds >= 1) {
+                gameState.diamonds -= 1;
+                gameState.petSlots += 1;
+                window.updateUI();
+                window.openModal("¡Slot Desbloqueado!", `Has desbloqueado un nuevo espacio para mascotas. Ahora tienes ${gameState.petSlots} slots.`, '¡A disfrutar!', 'bg-cyan-600');
+            } else {
+                 window.openModal("¡Diamantes Insuficientes!", `Necesitas 1 Diamante para desbloquear un nuevo slot.`, 'Error', 'bg-red-600');
+            }
+        };
+
+
+        // --- Universal Modal (for alerts, confirmations) ---
+
+        let modalCallback = null;
+        window.openModal = (title, message, closeText, closeBtnClass, confirmCallback = null) => {
+            const modal = document.getElementById('universal-modal');
+            document.getElementById('modal-title').innerHTML = title;
+            document.getElementById('modal-message').innerHTML = message;
+            
+            const actions = document.getElementById('modal-actions');
+            actions.innerHTML = '';
+            
+            modalCallback = confirmCallback;
+
+            if (confirmCallback) {
+                // Confirmation dialog
+                const confirmBtn = document.createElement('button');
+                confirmBtn.onclick = () => { modalCallback(); };
+                confirmBtn.className = `magic-button ${closeBtnClass} text-white font-bold py-2 px-4 rounded-lg`;
+                confirmBtn.textContent = closeText;
+                
+                const cancelBtn = document.createElement('button');
+                cancelBtn.onclick = window.closeModal;
+                cancelBtn.className = `magic-button bg-gray-500 hover:bg-gray-600 text-white font-bold py-2 px-4 rounded-lg`;
+                cancelBtn.textContent = 'Cancelar';
+                
+                actions.appendChild(cancelBtn);
+                actions.appendChild(confirmBtn);
+            } else {
+                // Simple notification/alert
+                const closeBtn = document.createElement('button');
+                closeBtn.onclick = window.closeModal;
+                closeBtn.className = `magic-button ${closeBtnClass} text-white font-bold py-2 px-4 rounded-lg`;
+                closeBtn.textContent = closeText;
+                actions.appendChild(closeBtn);
+            }
+
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        };
+
+        window.closeModal = () => {
+            document.getElementById('universal-modal').classList.remove('flex');
+            document.getElementById('universal-modal').classList.add('hidden');
+            modalCallback = null;
+        };
+        
+        // Initial setup on load (will be triggered after Firebase finishes auth)
+        window.addEventListener('load', () => {
+             // Only run if not using Firebase (local fallback)
+            if (!window.isAuthReady || !window.userId) { // Acceso corregido
+                window.updateUI();
+            }
+        });
+        
+    </script>
+</body>
+</html>
